@@ -1,0 +1,1 @@
+CMakeLists.txt not found in /home/hrabar/Desktop/AudioPluginsProject Select CMakeLists.txt

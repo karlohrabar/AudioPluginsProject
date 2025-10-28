@@ -1,0 +1,388 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+
+//==============================================================================
+AudioPluginAudioProcessor::AudioPluginAudioProcessor()
+    : AudioProcessor(BusesProperties()
+#if ! JucePlugin_IsMidiEffect
+#if ! JucePlugin_IsSynth
+          .withInput("Input", juce::AudioChannelSet::stereo(), true)
+#endif
+          .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+#endif
+      ), parameters(*this, nullptr, "Parameters", createParameterLayout())
+
+{
+}
+
+AudioPluginAudioProcessor::~AudioPluginAudioProcessor()
+{
+}
+
+juce::AudioProcessorValueTreeState &AudioPluginAudioProcessor::getParameters() {
+    return parameters;
+}
+
+//==============================================================================
+const juce::String AudioPluginAudioProcessor::getName() const
+{
+    return JucePlugin_Name;
+}
+
+bool AudioPluginAudioProcessor::acceptsMidi() const
+{
+   #if JucePlugin_WantsMidiInput
+    return true;
+   #else
+    return false;
+   #endif
+}
+
+bool AudioPluginAudioProcessor::producesMidi() const
+{
+   #if JucePlugin_ProducesMidiOutput
+    return true;
+   #else
+    return false;
+   #endif
+}
+
+bool AudioPluginAudioProcessor::isMidiEffect() const
+{
+   #if JucePlugin_IsMidiEffect
+    return true;
+   #else
+    return false;
+   #endif
+}
+
+double AudioPluginAudioProcessor::getTailLengthSeconds() const
+{
+    return 0.0;
+}
+
+int AudioPluginAudioProcessor::getNumPrograms()
+{
+    return 1;   // NB: some hosts don't cope very well if you tell them there are 0 programs,
+                // so this should be at least 1, even if you're not really implementing programs.
+}
+
+int AudioPluginAudioProcessor::getCurrentProgram()
+{
+    return 0;
+}
+
+void AudioPluginAudioProcessor::setCurrentProgram (int index)
+{
+    juce::ignoreUnused (index);
+}
+
+const juce::String AudioPluginAudioProcessor::getProgramName (int index)
+{
+    juce::ignoreUnused (index);
+    return {};
+}
+
+void AudioPluginAudioProcessor::changeProgramName (int index, const juce::String& newName)
+{
+    juce::ignoreUnused (index, newName);
+}
+
+//==============================================================================
+void AudioPluginAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+
+    int numChannels = getTotalNumOutputChannels();
+
+
+    biquads.clear();
+    biquads.resize(numChannels);
+
+    chebyLowPassFilters.resize(numChannels);
+    chebyHighPassFilters.resize(numChannels);
+    chebyBandPassFilters.resize(numChannels);
+    chebyBandStopFilters.resize(numChannels);
+
+
+    for (auto& biquad : biquads)
+        biquad.reset();
+
+    lastCutoff = -1.0f;
+    lastQ = -1.0f;
+    lastRipple = -1.0f;
+    lastGain = -1.0f;
+
+}
+
+void AudioPluginAudioProcessor::releaseResources()
+{
+    // When playback stops, you can use this as an opportunity to free up any
+    // spare memory, etc.
+}
+
+bool AudioPluginAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+  #if JucePlugin_IsMidiEffect
+    juce::ignoreUnused (layouts);
+    return true;
+  #else
+    // This is the place where you check if the layout is supported.
+    // In this template code we only support mono or stereo.
+    // Some plugin hosts, such as certain GarageBand versions, will only
+    // load plugins that support stereo bus layouts.
+    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::mono()
+     && layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+        return false;
+
+    // This checks if the input layout matches the output layout
+   #if ! JucePlugin_IsSynth
+    if (layouts.getMainOutputChannelSet() != layouts.getMainInputChannelSet())
+        return false;
+   #endif
+
+    return true;
+  #endif
+}
+
+void AudioPluginAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
+                                              juce::MidiBuffer& midiMessages)
+{
+    const int numChannels = buffer.getNumChannels();
+    const int numSamples = buffer.getNumSamples();
+
+    float currentCutoff = *parameters.getRawParameterValue("cutoff");
+
+    int filterType = *parameters.getRawParameterValue("filterType");
+
+    float currentQ = *parameters.getRawParameterValue("q");
+
+    float currentRipple = *parameters.getRawParameterValue("ripple");
+
+    float currentGain = *parameters.getRawParameterValue("gain");
+
+    //coefficient calculation
+    switch (filterType) {
+        case 0:
+            if (currentCutoff != lastCutoff) {
+                auto coeffs = calculateButterworthLPF(currentCutoff, getSampleRate());
+
+                for (auto& biquad : biquads)
+                    biquad.setCoefficients(coeffs.a0, coeffs.a1, coeffs.a2, coeffs.b1, coeffs.b2);
+
+                lastCutoff = currentCutoff;
+                lastQ = currentQ;
+            }
+        break;
+
+        case 1:
+            if (currentCutoff != lastCutoff) {
+                auto coeffs = calculateButterworthHPF(currentCutoff, getSampleRate());
+
+                for (auto& biquad : biquads)
+                    biquad.setCoefficients(coeffs.a0, coeffs.a1, coeffs.a2, coeffs.b1, coeffs.b2);
+
+                lastCutoff = currentCutoff;
+            }
+        break;
+        case 2:
+            if (currentCutoff != lastCutoff || currentQ != lastQ) {
+                auto coeffs = calculateButterworthBPF(currentCutoff, currentQ, getSampleRate());
+
+                for (auto& biquad : biquads)
+                    biquad.setCoefficients(coeffs.a0, coeffs.a1, coeffs.a2, coeffs.b1, coeffs.b2);
+
+                lastCutoff = currentCutoff;
+            }
+        break;
+        case 3:
+            if (currentCutoff != lastCutoff || currentQ != lastQ) {
+                auto coeffs = calculateButterworthBSF(currentCutoff, currentQ, getSampleRate());
+
+                for (auto& biquad : biquads)
+                    biquad.setCoefficients(coeffs.a0, coeffs.a1, coeffs.a2, coeffs.b1, coeffs.b2);
+
+                lastCutoff = currentCutoff;
+            };
+        break;
+        case 4:
+            if (currentCutoff != lastCutoff || currentRipple != lastRipple) {
+
+                for (int ch=0; ch<numChannels; ++ch) {
+                    chebyLowPassFilters[ch].setup(
+                        2,
+                        getSampleRate(),
+                        currentCutoff,
+                        currentRipple);
+                }
+            }
+        break;
+        case 5:
+            if (currentCutoff != lastCutoff || currentRipple != lastRipple) {
+
+                for (int ch=0; ch<numChannels; ++ch) {
+                    chebyHighPassFilters[ch].setup(
+                        2,
+                        getSampleRate(),
+                        currentCutoff,
+                        currentRipple);
+                }
+            }
+        break;
+        case 6:
+            if (currentCutoff != lastCutoff || currentRipple != lastRipple || currentQ != lastQ) {
+
+                double bandwidth = currentCutoff / currentQ;
+
+                for (int ch=0; ch<numChannels; ++ch) {
+                    chebyBandPassFilters[ch].setup(2,
+                        getSampleRate(),
+                        currentCutoff,
+                        bandwidth,
+                        currentRipple);
+                }
+            }
+        break;
+        case 7:
+            if (currentCutoff != lastCutoff || currentRipple != lastRipple || currentQ != lastQ) {
+
+                double bandwidth = currentCutoff / currentQ;
+
+                for (int ch=0; ch<numChannels; ++ch) {
+                    chebyBandStopFilters[ch].setup(2,
+                        getSampleRate(),
+                        currentCutoff,
+                        bandwidth,
+                        currentRipple);
+                }
+            }
+        break;
+
+        case 8:
+            if (currentCutoff != lastCutoff || currentGain != lastGain || currentQ != lastQ) {
+
+                auto coeffs = calculateParametricEQ(currentCutoff, currentQ, currentGain, getSampleRate());
+
+                for (auto& biquad : biquads)
+                    biquad.setCoefficients(coeffs.a0, coeffs.a1, coeffs.a2, coeffs.b1, coeffs.b2);
+
+                lastCutoff = currentCutoff;
+            }
+
+        default:
+            break;
+    }
+
+
+    //processing of actual samples
+    for (int channel = 0; channel < numChannels; ++channel)
+    {
+        auto* channelData = buffer.getWritePointer (channel);
+        if (filterType == 4)
+            chebyLowPassFilters[channel].process(numSamples, &channelData);
+        else if (filterType == 5)
+            chebyHighPassFilters[channel].process(numSamples, &channelData);
+        else if (filterType == 6)
+            chebyBandPassFilters[channel].process(numSamples, &channelData);
+        else if (filterType == 7)
+            chebyBandStopFilters[channel].process(numSamples, &channelData);
+
+        else {
+            for (int i = 0; i<numSamples; ++i)
+                channelData[i] = biquads[channel].processSample(channelData[i]);
+        }
+    }
+
+    if (analyzer != nullptr)
+        analyzer->pushSamplesFromBuffer(buffer);
+
+
+}
+
+//==============================================================================
+bool AudioPluginAudioProcessor::hasEditor() const
+{
+    return true; // (change this to false if you choose to not supply an editor)
+}
+
+juce::AudioProcessorEditor* AudioPluginAudioProcessor::createEditor()
+{
+    return new AudioPluginAudioProcessorEditor(*this);
+    //return new juce::GenericAudioProcessorEditor(*this);
+}
+
+//==============================================================================
+void AudioPluginAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    // You should use this method to store your parameters in the memory block.
+    // You could do that either as raw data, or use the XML or ValueTree classes
+    // as intermediaries to make it easy to save and load complex data.
+    juce::ignoreUnused (destData);
+}
+
+void AudioPluginAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    // You should use this method to restore your parameters from this memory block,
+    // whose contents will have been created by the getStateInformation() call.
+    juce::ignoreUnused (data, sizeInBytes);
+}
+
+//==============================================================================
+// This creates new instances of the plugin..
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new AudioPluginAudioProcessor();
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout AudioPluginAudioProcessor::createParameterLayout() {
+     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>("filterType",
+    "Filter Type", juce::StringArray{"buttLPF",
+    "buttHPF",
+    "buttBPF",
+    "buttBSF",
+    "chebyLPF",
+    "chebyHPF",
+    "chebyBPF",
+    "chebyBSF",
+    "parametricEQ"}, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        "cutoff",
+        "Cutoff Frequency",
+        juce::NormalisableRange<float>(
+            20.0f, 20000.f, 1.0f, 0.25f),
+            1000.f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("q", "Q", juce::NormalisableRange<float>(
+        0.1f,20.f,0.01f, 0.3f),1.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+    "ripple",
+    "Ripple (dB)",
+    juce::NormalisableRange<float>(0.01f, 3.0f, 0.01f),
+    0.5f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("gain", "Gain (dB)",
+        juce::NormalisableRange<float>(-24.0f, 24.0f, 0.01f), 0.0f));
+
+     return {params.begin(), params.end()};
+}
+
+void AudioPluginAudioProcessor::pushNextAudioBlockForAnalyser(const juce::AudioBuffer<float>& buffer)
+{
+    const std::scoped_lock lock(analyserMutex);
+    analyserBuffer = buffer;
+}
+
+void AudioPluginAudioProcessor::getAnalyserAudioBlock(juce::AudioBuffer<float>& destBuffer)
+{
+    const std::scoped_lock lock(analyserMutex);
+    destBuffer = analyserBuffer;
+}
+
+void AudioPluginAudioProcessor::setAnalyzerReference(AnalyzerComponent *analyzerPtr) {
+    analyzer = analyzerPtr;
+}
